@@ -70,7 +70,7 @@
         ],
         "x": 34,
         "y": 379,
-        "w": 1678,
+        "w": 2008,
         "h": 242
     },
     {
@@ -322,11 +322,15 @@
             "97b81252f041802d",
             "4feef52903c69f4f",
             "822b83f5ab668080",
-            "b95680e1eba4cbec"
+            "b95680e1eba4cbec",
+            "9eaf5b01ad50102c",
+            "9eaf5b01ad50102d",
+            "9eaf5b01ad50102e",
+            "9eaf5b01ad50102f"
         ],
         "x": 34,
         "y": 999,
-        "w": 752,
+        "w": 1642,
         "h": 82
     },
     {
@@ -348,11 +352,13 @@
             "319155f46f05a6de",
             "12af12c5b6101045",
             "db30fae90dc1b2b1",
-            "7e43b7514ae66f78"
+            "7e43b7514ae66f78",
+            "9eaf5b01ad50102a",
+            "9eaf5b01ad50102b"
         ],
         "x": 74,
         "y": 459,
-        "w": 1612,
+        "w": 1942,
         "h": 82
     },
     {
@@ -733,7 +739,7 @@
         "z": "8c0b3bb828bc8cb4",
         "g": "b6887c1b0da2c5a3",
         "name": "Mapping",
-        "func": "// Map to batteries array\nmsg.batteries.push({\n    id: `M${msg.battery_index}`,\n    power: parseInt(msg.battery_power,10),\n    charging_max: parseInt(msg.max_charge_power,10),\n    discharging_max: parseInt(msg.max_discharge_power,10),\n    soc: parseInt(msg.battery_state_of_charge,10),\n    soc_max: parseInt(msg.charging_cutoff_capacity,10),\n    soc_min: parseInt(msg.discharging_cutoff_capacity,10),\n    inverter: String(msg.inverter_state),\n    energy: Number(msg.battery_remaining_capacity),\n    energy_max: Number(msg.battery_total_energy),\n    rs485: String(msg.rs485_control_mode)\n    });\n\n// Continue\nreturn msg;",
+        "func": "// Normalize optional phase assignment\nconst normalizedPhase = String(msg.battery_phase || \"\").trim().toUpperCase();\nconst phase = [\"L1\", \"L2\", \"L3\"].includes(normalizedPhase) ? normalizedPhase : \"unassigned\";\n\n// Map to batteries array\nmsg.batteries.push({\n    id: `M${msg.battery_index}`,\n    phase: phase,\n    power: parseInt(msg.battery_power,10),\n    charging_max: parseInt(msg.max_charge_power,10),\n    discharging_max: parseInt(msg.max_discharge_power,10),\n    soc: parseInt(msg.battery_state_of_charge,10),\n    soc_max: parseInt(msg.charging_cutoff_capacity,10),\n    soc_min: parseInt(msg.discharging_cutoff_capacity,10),\n    inverter: String(msg.inverter_state),\n    energy: Number(msg.battery_remaining_capacity),\n    energy_max: Number(msg.battery_total_energy),\n    rs485: String(msg.rs485_control_mode)\n    });\n\n// Continue\nreturn msg;",
         "outputs": 1,
         "timeout": 0,
         "noerr": 0,
@@ -2143,7 +2149,7 @@
         "y": 500,
         "wires": [
             [
-                "ff408f03dda4da66"
+                "9eaf5b01ad50102a"
             ]
         ]
     },
@@ -2153,7 +2159,7 @@
         "z": "8c0b3bb828bc8cb4",
         "g": "b6887c1b0da2c5a3",
         "name": "Loop end",
-        "func": "// cleanup \ndelete msg.battery_index;\n\ndelete msg.battery_power;\ndelete msg.max_charge_power;\ndelete msg.max_discharge_power;\ndelete msg.battery_state_of_charge;\ndelete msg.charging_cutoff_capacity;\ndelete msg.discharging_cutoff_capacity;\ndelete msg.inverter_state;\ndelete msg.battery_remaining_capacity;\ndelete msg.battery_total_energy;\ndelete msg.rs485_control_mode;\n\nreturn msg;",
+        "func": "// cleanup \ndelete msg.battery_index;\n\ndelete msg.battery_power;\ndelete msg.max_charge_power;\ndelete msg.max_discharge_power;\ndelete msg.battery_state_of_charge;\ndelete msg.charging_cutoff_capacity;\ndelete msg.discharging_cutoff_capacity;\ndelete msg.inverter_state;\ndelete msg.battery_remaining_capacity;\ndelete msg.battery_total_energy;\ndelete msg.rs485_control_mode;\ndelete msg.battery_phase;\ndelete msg.template;\n\nreturn msg;",
         "outputs": 1,
         "timeout": 0,
         "noerr": 0,
@@ -2747,7 +2753,7 @@
         "z": "8c0b3bb828bc8cb4",
         "g": "e8f08eb47231b083",
         "name": "Custom logger",
-        "func": "/**\n * Custom Logger Function\n * * Provides centralized logging, node-status updates, and message tracing.\n * Specifically designed for Home Battery Control logic within Node-RED.\n * \n * Debug dashboard updating:\n * A msg needs to reach 'Strategy Evaluation' or be passed to the \"Show on debug board\" trigger node.\n * Errors are automatically passed to the \"Show on debug board\" trigger node.\n * \n * * @param {object} callingNode - The context of the calling node (pass 'this').\n * @param {string} text - The log message/explanation.\n * @param {string} level - Log level: 'log', 'warn', 'error', or 'info' (default: 'info').\n * \n * Note: anything above 'info' will also write to the Node-RED log files \n * \n * * @usage: \n * const log = global.get(\"logger\");\n * log(this, \"Charging cycle started\");\n */\nconst customLogger = (callingNode, text, level = 'info') => {\n    \n    // Log only when debug_mode is ON\n    const debug_mode = global.get(\"debug_mode\") || false;\n    if(debug_mode == false) return null;\n\n    // Max log elements to keep\n    const MAX_ELEMENTS = 100;\n\n    // Create the YYYY-MM-DD HH:MM:SS.mmm format\n    const now = new Date();\n    const timestamp = now.getHours().toString().padStart(2, '0') + \":\" +\n                now.getMinutes().toString().padStart(2, '0') + \":\" +\n                now.getSeconds().toString().padStart(2, '0') + \".\" +\n                now.getMilliseconds().toString().padStart(3, '0');\n\n    const formattedTimeLevel = `${timestamp} [${level.toLowerCase()}]`;\n    \n    // Get the name of the node or fallback to the ID\n    const nodeName = callingNode.__node__ ? callingNode.__node__.name || callingNode.__node__.id : undefined;\n    // Get the name of the Flow/Tab\n    const flowName = callingNode.env.get(\"NR_FLOW_NAME\") || \"Unknown flow\";\n    // Explain to the Home Battery Control user what is going on\n    const formattedExplenation = `[${flowName} >> ${nodeName}]: ${text}`;\n\n    // Level icons\n    let icon = \"⚪\";\n    switch (level) {\n        case \"info\":\n            icon = \"ℹ️\";\n            break;\n        case \"log\":\n            icon = \"🔧\";\n            break;\n        case \"warn\":\n            icon = \"⚠️\";      \n            break;\n        case \"error\":\n            icon = \"❌\";\n            break;\n    }\n\n    // Enrich msg with log info\n    const msg = callingNode.msg;\n    (msg.log = msg.log || []).push({ timestamp: timestamp, level:level, flow:flowName, node:nodeName, payload: text, icon: icon});\n\n    if (msg.log.length > MAX_ELEMENTS) {\n        // Slice keeps the last X elements\n        msg.log = msg.log.slice(-MAX_ELEMENTS);\n    }\n\n    // Log to the Node-RED system log\n    switch (level) {\n        case \"log\":\n            node.log(`${formattedExplenation}`);\n            break;\n        case \"warn\":\n            node.warn(`${formattedExplenation}`);       \n            break;\n        case \"error\":\n            node.error(`${formattedExplenation}`, callingNode.msg);\n            break;\n        default:\n            // don't log to logfiles by default\n    }\n\n};\n\nglobal.set('logger', customLogger);\nglobal.set('unhandledException', \"\");\nreturn msg;",
+        "func": "/**\n * Custom Logger Function\n * * Provides centralized logging, node-status updates, and message tracing.\n * Specifically designed for Home Battery Control logic within Node-RED.\n * \n * Debug dashboard updating:\n * A msg needs to reach 'Strategy Evaluation' or be passed to the \"Show on debug board\" trigger node.\n * Errors are automatically passed to the \"Show on debug board\" trigger node.\n * \n * * @param {object} callingNode - The context of the calling node (pass 'this').\n * @param {string} text - The log message/explanation.\n * @param {string} level - Log level: 'log', 'warn', 'error', or 'info' (default: 'info').\n * \n * Note: anything above 'info' will also write to the Node-RED log files \n * \n * * @usage: \n * const log = global.get(\"logger\");\n * log(this, \"Charging cycle started\");\n */\nconst customLogger = (callingNode, text, level = 'info') => {\n    \n    // Log only when debug_mode is ON\n    const debug_mode = global.get(\"debug_mode\") || false;\n    if(debug_mode == false) return null;\n\n    // Max log elements to keep\n    const MAX_ELEMENTS = 100;\n\n    // Create the YYYY-MM-DD HH:MM:SS.mmm format\n    const now = new Date();\n    const timestamp = now.getHours().toString().padStart(2, '0') + \":\" +\n                now.getMinutes().toString().padStart(2, '0') + \":\" +\n                now.getSeconds().toString().padStart(2, '0') + \".\" +\n                now.getMilliseconds().toString().padStart(3, '0');\n\n    const formattedTimeLevel = `${timestamp} [${level.toLowerCase()}]`;\n    \n    // Get the name of the node or fallback to the ID\n    const nodeName = callingNode.__node__ ? callingNode.__node__.name || callingNode.__node__.id : undefined;\n    // Get the name of the Flow/Tab\n    const flowName = callingNode.env.get(\"NR_FLOW_NAME\") || \"Unknown flow\";\n    // Explain to the Home Battery Control user what is going on\n    const formattedExplenation = `[${flowName} >> ${nodeName}]: ${text}`;\n\n    // Level icons\n    let icon = \"\u26aa\";\n    switch (level) {\n        case \"info\":\n            icon = \"\u2139\ufe0f\";\n            break;\n        case \"log\":\n            icon = \"\ud83d\udd27\";\n            break;\n        case \"warn\":\n            icon = \"\u26a0\ufe0f\";      \n            break;\n        case \"error\":\n            icon = \"\u274c\";\n            break;\n    }\n\n    // Enrich msg with log info\n    const msg = callingNode.msg;\n    (msg.log = msg.log || []).push({ timestamp: timestamp, level:level, flow:flowName, node:nodeName, payload: text, icon: icon});\n\n    if (msg.log.length > MAX_ELEMENTS) {\n        // Slice keeps the last X elements\n        msg.log = msg.log.slice(-MAX_ELEMENTS);\n    }\n\n    // Log to the Node-RED system log\n    switch (level) {\n        case \"log\":\n            node.log(`${formattedExplenation}`);\n            break;\n        case \"warn\":\n            node.warn(`${formattedExplenation}`);       \n            break;\n        case \"error\":\n            node.error(`${formattedExplenation}`, callingNode.msg);\n            break;\n        default:\n            // don't log to logfiles by default\n    }\n\n};\n\nglobal.set('logger', customLogger);\nglobal.set('unhandledException', \"\");\nreturn msg;",
         "outputs": 1,
         "timeout": 0,
         "noerr": 0,
@@ -3524,7 +3530,7 @@
         "y": 1040,
         "wires": [
             [
-                "4b000ddf58de69cf"
+                "9eaf5b01ad50102c"
             ]
         ]
     },
@@ -3850,5 +3856,131 @@
         "modules": {
             "node-red-contrib-home-assistant-websocket": "0.80.3"
         }
+    },
+    {
+        "id": "9eaf5b01ad50102a",
+        "type": "function",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "9dc19a3d7702a6fd",
+        "name": "Phase template",
+        "func": "// Prepare optional battery phase helper lookup\nmsg.template = `{{ states('input_select.marstek_m${msg.battery_index}_phase') }}`;\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1760,
+        "y": 500,
+        "wires": [
+            [
+                "9eaf5b01ad50102b"
+            ]
+        ]
+    },
+    {
+        "id": "9eaf5b01ad50102b",
+        "type": "api-render-template",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "9dc19a3d7702a6fd",
+        "name": "Phase",
+        "server": "176d29a.6f648d6",
+        "version": 0,
+        "template": "",
+        "resultsLocation": "battery_phase",
+        "resultsLocationType": "msg",
+        "templateLocation": "",
+        "templateLocationType": "none",
+        "x": 1920,
+        "y": 500,
+        "wires": [
+            [
+                "ff408f03dda4da66"
+            ]
+        ]
+    },
+    {
+        "id": "9eaf5b01ad50102c",
+        "type": "api-render-template",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "54ce41995f36588b",
+        "name": "Max phase power",
+        "server": "176d29a.6f648d6",
+        "version": 0,
+        "template": "{{ states('input_number.house_battery_control_max_phase_power') | float(5500) }}",
+        "resultsLocation": "grid_power_limit_phase",
+        "resultsLocationType": "msg",
+        "templateLocation": "",
+        "templateLocationType": "none",
+        "x": 880,
+        "y": 1040,
+        "wires": [
+            [
+                "9eaf5b01ad50102d"
+            ]
+        ]
+    },
+    {
+        "id": "9eaf5b01ad50102d",
+        "type": "function",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "54ce41995f36588b",
+        "name": "Normalize phase limit",
+        "func": "const phaseLimit = Number(RED.util.getMessageProperty(msg, \"grid_power_limit_phase\"));\nRED.util.setMessageProperty(\n    msg,\n    \"grid_power_limit_phase\",\n    Number.isFinite(phaseLimit) && phaseLimit > 0 ? phaseLimit : 5500,\n    true\n);\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1080,
+        "y": 1040,
+        "wires": [
+            [
+                "9eaf5b01ad50102e"
+            ]
+        ]
+    },
+    {
+        "id": "9eaf5b01ad50102e",
+        "type": "api-render-template",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "54ce41995f36588b",
+        "name": "Phase grid power",
+        "server": "176d29a.6f648d6",
+        "version": 0,
+        "template": "{%- macro phase_power(entity_id) -%}\n{%- set raw = states(entity_id) -%}\n{%- if raw in ['unknown', 'unavailable', 'none', 'None', ''] -%}\nnull\n{%- elif is_number(raw) -%}\n{{ raw | float }}\n{%- else -%}\nnull\n{%- endif -%}\n{%- endmacro -%}\n{\"L1\": {{ phase_power('sensor.p1_meter_l1_power') }}, \"L2\": {{ phase_power('sensor.p1_meter_l2_power') }}, \"L3\": {{ phase_power('sensor.p1_meter_l3_power') }}}",
+        "resultsLocation": "grid_power_phase",
+        "resultsLocationType": "msg",
+        "templateLocation": "",
+        "templateLocationType": "none",
+        "x": 1290,
+        "y": 1040,
+        "wires": [
+            [
+                "9eaf5b01ad50102f"
+            ]
+        ]
+    },
+    {
+        "id": "9eaf5b01ad50102f",
+        "type": "function",
+        "z": "8c0b3bb828bc8cb4",
+        "g": "54ce41995f36588b",
+        "name": "Normalize phase power",
+        "func": "let phasePower = RED.util.getMessageProperty(msg, \"grid_power_phase\");\n\nif (typeof phasePower === \"string\") {\n    const rawPhasePower = phasePower.trim();\n    if (rawPhasePower.length > 0) {\n        try {\n            phasePower = JSON.parse(rawPhasePower);\n        } catch (error) {\n            phasePower = {};\n        }\n    } else {\n        phasePower = {};\n    }\n}\n\nif (!phasePower || typeof phasePower !== \"object\") {\n    phasePower = {};\n}\n\nconst toNumberOrNull = (value) => {\n    const numericValue = Number(value);\n    return Number.isFinite(numericValue) ? numericValue : null;\n};\n\nRED.util.setMessageProperty(msg, \"grid_power_phase\", {\n    L1: toNumberOrNull(phasePower.L1 ?? phasePower.l1),\n    L2: toNumberOrNull(phasePower.L2 ?? phasePower.l2),\n    L3: toNumberOrNull(phasePower.L3 ?? phasePower.l3),\n}, true);\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1510,
+        "y": 1040,
+        "wires": [
+            [
+                "4b000ddf58de69cf"
+            ]
+        ]
     }
 ]
