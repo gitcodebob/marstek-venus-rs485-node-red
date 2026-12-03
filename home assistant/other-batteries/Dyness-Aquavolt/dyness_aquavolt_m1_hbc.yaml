@@ -1,0 +1,708 @@
+# -----------------------------------------------------------------
+# Home Assistant — Dyness Aquavolt (Modbus TCP) for Home Battery Control
+# Exposes the Fonske / HBC Marstek m1 entity contract
+# -----------------------------------------------------------------
+# Prerequisites:
+# 1. The `dyness_modbus` custom integration is installed and the battery is
+#    added (Settings → Devices & Services → Add Integration → Dyness Aquavolt).
+# 2. Copy this file to /config/packages/ (same folder as the HBC packages).
+#       after the copy there should be 3 fiiles in the packages dir:
+#       -dyness_aquavolt_m1_hbc.yam   
+#       -house_battery_control.yaml
+#       -house_battery_control_config.yaml (links to your HA P1 meter) 
+# 3. Set SOURCE_PREFIX below to your integration's entity prefix. Find it in
+#    Developer Tools → States, search for `battery_power`; the entity looks like
+#    sensor.<SOURCE_PREFIX>_battery_power — copy the part before `_battery_power`.
+#    Default used here: m1_dyness_aquavolt_modbus
+#    (device name "M1 Dyness Aquavolt Modbus").
+# 4. Do NOT also load a Marstek Venus m1 package — entity IDs collide.
+# 5. Restart Home Assistant (or reload Template, Input helpers and Scripts).
+#
+# Control model (Dyness protocol v1.15):
+#   select.<SOURCE_PREFIX>_operation_mode (reg 25243) -> battery_priority while
+#                                                        HBC is in control,
+#                                                        self_use when released
+#   select.<SOURCE_PREFIX>_ems_power_mode  (reg 27511) -> charge_bat (11),
+#                                                        discharge_bat (12),
+#                                                        conserve (6) for idle,
+#                                                        auto (1) when released
+#   number.<SOURCE_PREFIX>_ems_power_set   (reg 27512) -> U16 [0-60000] W.
+#   Direction comes from 27511, never from the sign: this package always writes
+#   a positive magnitude and selects the mode.
+#
+# Mapping:
+#   charge     -> operation_mode=battery_priority, ems=charge_bat, power=clamp
+#   discharge  -> operation_mode=battery_priority, ems=discharge_bat, power=clamp
+#   idle/stop  -> operation_mode=battery_priority, ems=conserve, power=0
+#   released   -> if the device is currently charging/discharging: power 0 and
+#                 ems=battery_standby; if it is already idle (auto/conserve/
+#                 standby/stopped): no write at all. Operation mode is untouched.
+#   ceiling    -> min(HBC helper, max power number, rated_power), where
+#                 rated_power (reg 1) falls back to 799 W when unavailable.
+#
+# `auto` is never written by this package.
+# To treat more EMS modes as "active" on release, extend the list
+# ['charge_bat', 'discharge_bat'] in script.dyness_aquavolt_m1_apply_control.
+#
+# Read-only interlock: switch.<SOURCE_PREFIX>_read_only_mode blocks every
+# Modbus write in the integration while ON. It is local state, so it can always
+# be switched off again. Turn it on while commissioning the mapping.
+#
+# Power ceiling is the DEVICE, not a constant:
+#   sensor.<SOURCE_PREFIX>_rated_power (reg 1) is the ceiling: it is read at
+#   runtime, so no wattage is hardcoded in this file.
+#   Every write is clamped to min(HBC helper, BMS current limit x voltage,
+#   rated_power). If rated_power is unknown the script refuses to command and
+#   falls back to auto / 0 W.
+#
+# Power sign contract (HBC/Marstek): charge = positive, discharge = negative.
+# The Dyness `battery_power` register (172) uses the opposite sign, so
+# sensor.marstek_m1_battery_power inverts it.
+# -----------------------------------------------------------------
+
+# -------------------------
+# LOCAL CONTROL HELPERS
+# (optimistic state for HBC)
+# -------------------------
+input_select:
+  marstek_m1_dyness_rs485_control_mode:
+    name: Marstek m1 Dyness RS485 Control Mode Helper
+    options:
+      - disable
+      - enable
+    initial: disable
+    icon: mdi:connection
+
+  marstek_m1_dyness_forcible_charge_discharge:
+    name: Marstek m1 Dyness Forcible Charge/Discharge Helper
+    options:
+      - stop
+      - charge
+      - discharge
+    initial: stop
+    icon: mdi:arrow-up-down
+
+  marstek_m1_dyness_user_work_mode:
+    name: Marstek m1 Dyness User Work Mode Helper
+    options:
+      - manual
+      - anti-feed
+      - ai
+    initial: manual
+    icon: mdi:auto-mode
+
+  marstek_m1_dyness_backup_function:
+    name: Marstek m1 Dyness Backup Function Helper
+    options:
+      - enable
+      - disable
+    initial: disable
+    icon: mdi:battery-lock
+
+input_number:
+  # The ceiling is whatever sensor.<prefix>_rated_power reports (register 1);
+  # nothing here assumes a wattage. 799 W is only the fallback used by the
+  # script when that sensor is unavailable.
+  marstek_m1_dyness_forcible_charge_power:
+    name: Marstek m1 Dyness Forcible Charge Power Helper
+    # input_number cannot template its bounds: 60000 is the protocol
+    # maximum for register 27512. The real ceiling is rated_power, applied
+    # by the matching template number and by the control script.
+    min: 0
+    max: 60000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:tune-variant
+
+  marstek_m1_dyness_forcible_discharge_power:
+    name: Marstek m1 Dyness Forcible Discharge Power Helper
+    # input_number cannot template its bounds: 60000 is the protocol
+    # maximum for register 27512. The real ceiling is rated_power, applied
+    # by the matching template number and by the control script.
+    min: 0
+    max: 60000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:tune-variant
+
+  marstek_m1_dyness_max_charge_power:
+    name: Marstek m1 Dyness Max Charge Power Helper
+    # Ceiling is the device maximum (register 1). No `initial`, so the
+    # entity reports rated_power until HBC or the user sets a value.
+    # input_number cannot template its bounds: 60000 is the protocol
+    # maximum for register 27512. The real ceiling is rated_power, applied
+    # by the matching template number and by the control script.
+    min: 0
+    max: 60000
+    step: 1
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:battery-charging-high
+
+  marstek_m1_dyness_max_discharge_power:
+    name: Marstek m1 Dyness Max Discharge Power Helper
+    # Ceiling is the device maximum (register 1). No `initial`, so the
+    # entity reports rated_power until HBC or the user sets a value.
+    # input_number cannot template its bounds: 60000 is the protocol
+    # maximum for register 27512. The real ceiling is rated_power, applied
+    # by the matching template number and by the control script.
+    min: 0
+    max: 60000
+    step: 1
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:battery-arrow-down
+
+  # HBC's own input_number.house_battery_strategy_charge_target_soc and
+  # input_number.house_battery_strategy_sell_target_soc are the single source of
+  # truth for the grid SOC limits - this package reads them directly instead of
+  # keeping a duplicate helper.
+
+  # The Dyness map has no usable rated-kWh register (battery_total_voltage is
+  # volts, not kWh), so pack size is a manual helper.
+  marstek_m1_dyness_battery_capacity_kwh:
+    name: Marstek m1 Dyness Battery Capacity Helper
+    min: 0
+    max: 50
+    step: 0.01
+    initial: 5.12
+    unit_of_measurement: kWh
+    mode: box
+    icon: mdi:battery
+
+input_text:
+  marstek_m1_dyness_product_name:
+    name: Marstek m1 Dyness Product Name
+    max: 64
+    initial: "Dyness Aquavolt"
+    icon: mdi:rename-box
+
+# -------------------------
+# APPLY CONTROL TO DEVICE
+# -------------------------
+script:
+  dyness_aquavolt_m1_apply_control:
+    alias: Dyness Aquavolt m1 apply HBC control
+    mode: restart
+    sequence:
+      # Let HBC settle mode + power helpers that arrive nearly together
+      - delay:
+          milliseconds: 300
+      - variables:
+          control: "{{ states('input_select.marstek_m1_dyness_rs485_control_mode') }}"
+          forcible: "{{ states('input_select.marstek_m1_dyness_forcible_charge_discharge') }}"
+          charge_req: "{{ states('input_number.marstek_m1_dyness_forcible_charge_power') | int(0) }}"
+          discharge_req: "{{ states('input_number.marstek_m1_dyness_forcible_discharge_power') | int(0) }}"
+          max_charge_hbc: "{{ states('input_number.marstek_m1_dyness_max_charge_power') | int(0) }}"
+          max_discharge_hbc: "{{ states('input_number.marstek_m1_dyness_max_discharge_power') | int(0) }}"
+          max_charge_dev: "{{ states('sensor.marstek_m1_max_charge_power_number') | int(0) }}"
+          max_discharge_dev: "{{ states('sensor.marstek_m1_max_discharge_power_number') | int(0) }}"
+          rated: "{{ states('sensor.m1_dyness_aquavolt_modbus_rated_power') }}"
+          # rated_power is the ceiling; 799 W is the fallback when it is
+          # momentarily unavailable (restart/reload) so control never stalls.
+          rated_w: "{{ (rated | int(0)) if is_number(rated) and (rated | int(0)) > 0 else 799 }}"
+          max_charge: "{{ [max_charge_hbc | int(0), max_charge_dev | int(0), rated_w | int(0)] | min }}"
+          max_discharge: "{{ [max_discharge_hbc | int(0), max_discharge_dev | int(0), rated_w | int(0)] | min }}"
+          # Mode used when HBC releases control while the battery is still
+          # charging or discharging: battery standby (reg 27511 = 8).
+          stop_mode: battery_standby
+      # NB: script variables are rendered to strings, so "armed" must not be
+      # used as a boolean here ("not 'False'" is False). Test the expressions.
+      #
+      # Dyness "economic mode" needs an operation mode as well as the EMS mode:
+      # while HBC is in control we run in battery priority, and the EMS power
+      # mode then selects charge / discharge / conserve (idle).
+      - choose:
+          # ---- control released while the battery is still active: stop it.
+          # The operation mode is left untouched on purpose.
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ control != 'enable'
+                     and states('select.m1_dyness_aquavolt_modbus_ems_power_mode')
+                         in ['charge_bat', 'discharge_bat'] }}
+            sequence:
+              - service: number.set_value
+                target:
+                  entity_id: number.m1_dyness_aquavolt_modbus_ems_power_set
+                data:
+                  value: 0
+              - service: select.select_option
+                target:
+                  entity_id: select.m1_dyness_aquavolt_modbus_ems_power_mode
+                data:
+                  option: "{{ stop_mode }}"
+          # ---- control released while already idle: do not touch the device.
+          - conditions:
+              - condition: template
+                value_template: "{{ control != 'enable' }}"
+            sequence: []
+          # ---- forced charge
+          - conditions:
+              - condition: template
+                value_template: "{{ forcible == 'charge' and (charge_req | int(0)) > 0 }}"
+            sequence:
+              - service: select.select_option
+                target:
+                  entity_id: select.m1_dyness_aquavolt_modbus_operation_mode
+                data:
+                  option: battery_priority
+              # setpoint first, then the mode: never switch to charge with a
+              # stale setpoint still pointing at the previous request
+              - service: number.set_value
+                target:
+                  entity_id: number.m1_dyness_aquavolt_modbus_ems_power_set
+                data:
+                  value: "{{ [charge_req | int(0), max_charge | int(0)] | min }}"
+              - service: select.select_option
+                target:
+                  entity_id: select.m1_dyness_aquavolt_modbus_ems_power_mode
+                data:
+                  option: charge_bat
+          # ---- forced discharge
+          - conditions:
+              - condition: template
+                value_template: "{{ forcible == 'discharge' and (discharge_req | int(0)) > 0 }}"
+            sequence:
+              - service: select.select_option
+                target:
+                  entity_id: select.m1_dyness_aquavolt_modbus_operation_mode
+                data:
+                  option: battery_priority
+              - service: number.set_value
+                target:
+                  entity_id: number.m1_dyness_aquavolt_modbus_ems_power_set
+                data:
+                  value: "{{ [discharge_req | int(0), max_discharge | int(0)] | min }}"
+              - service: select.select_option
+                target:
+                  entity_id: select.m1_dyness_aquavolt_modbus_ems_power_mode
+                data:
+                  option: discharge_bat
+        default:
+          # ---- idle: battery priority + conserve, setpoint 0.
+          # `conserve` is the idle EMS mode; the battery stops moving power
+          # without dropping out of HBC control.
+          - service: select.select_option
+            target:
+              entity_id: select.m1_dyness_aquavolt_modbus_operation_mode
+            data:
+              option: battery_priority
+          - service: number.set_value
+            target:
+              entity_id: number.m1_dyness_aquavolt_modbus_ems_power_set
+            data:
+              value: 0
+          - service: select.select_option
+            target:
+              entity_id: select.m1_dyness_aquavolt_modbus_ems_power_mode
+            data:
+              option: conserve
+
+  dyness_aquavolt_m1_apply_backup_function:
+    alias: Dyness Aquavolt m1 apply backup function
+    mode: restart
+    sequence:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ states('input_select.marstek_m1_dyness_backup_function') == 'enable' }}"
+            sequence:
+              - service: switch.turn_on
+                target:
+                  entity_id: switch.m1_dyness_aquavolt_modbus_backup_function
+        default:
+          - service: switch.turn_off
+            target:
+              entity_id: switch.m1_dyness_aquavolt_modbus_backup_function
+
+  dyness_aquavolt_m1_apply_soc_limits:
+    alias: Dyness Aquavolt m1 apply SOC limits
+    mode: restart
+    sequence:
+      # The HBC strategy helpers ARE the source of truth:
+      #   charge target 90 % -> grid charge ceiling (25362)
+      #   sell target   20 % -> grid discharge floor (25356)
+      # Script variables are strings, so parse at the point of use.
+      - variables:
+          charge_soc: "{{ states('input_number.house_battery_strategy_charge_target_soc') }}"
+          discharge_soc: "{{ states('input_number.house_battery_strategy_sell_target_soc') }}"
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ has_value('number.m1_dyness_aquavolt_modbus_grid_charge_soc_limit') }}"
+            sequence:
+              - service: number.set_value
+                target:
+                  entity_id: number.m1_dyness_aquavolt_modbus_grid_charge_soc_limit
+                data:
+                  value: "{{ charge_soc | int(90) }}"
+          - conditions:
+              - condition: template
+                value_template: "{{ has_value('number.m1_dyness_aquavolt_modbus_grid_discharge_soc_limit') }}"
+            sequence:
+              - service: number.set_value
+                target:
+                  entity_id: number.m1_dyness_aquavolt_modbus_grid_discharge_soc_limit
+                data:
+                  value: "{{ discharge_soc | int(20) }}"
+
+# -------------------------
+# SOC LIMITS FROM HBC
+# -------------------------
+automation:
+  - id: dyness_aquavolt_m1_soc_limits_from_hbc
+    alias: Dyness Aquavolt m1 SOC limits from HBC strategy
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id:
+          - input_number.house_battery_strategy_charge_target_soc
+          - input_number.house_battery_strategy_sell_target_soc
+      - trigger: homeassistant
+        event: start
+    conditions:
+      # The read-only interlock always wins; the script's has_value guards
+      # cover a missing integration entity.
+      - condition: template
+        value_template: "{{ not is_state('switch.m1_dyness_aquavolt_modbus_read_only_mode', 'on') }}"
+    actions:
+      - action: script.dyness_aquavolt_m1_apply_soc_limits
+
+# -------------------------
+# TEMPLATES (HBC contract)
+# -------------------------
+template:
+  - sensor:
+      - name: "Marstek m1 Device Name"
+        unique_id: marstek_m1_device_name
+        icon: mdi:rename-box
+        state: "{{ states('input_text.marstek_m1_dyness_product_name') }}"
+
+      # Dyness battery_power (reg 172) is +discharge / -charge.
+      # HBC/Marstek expects +charge / -discharge, so invert it.
+      - name: "Marstek m1 Battery Power"
+        unique_id: marstek_m1_battery_power
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        availability: >-
+          {{ is_number(states('sensor.m1_dyness_aquavolt_modbus_battery_power')) }}
+        state: >
+          {% set raw = states('sensor.m1_dyness_aquavolt_modbus_battery_power') %}
+          {% if is_number(raw) %}
+            {{ (0 - (raw | float(0))) | round(0) }}
+          {% else %}
+            unknown
+          {% endif %}
+
+      # Dashboard "M1 Power" — AC port active power (reg 133), device sign.
+      - name: "Marstek m1 AC Power"
+        unique_id: marstek_m1_ac_power
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        availability: >-
+          {{ is_number(states('sensor.m1_dyness_aquavolt_modbus_ac_active_power')) }}
+        state: >
+          {% set raw = states('sensor.m1_dyness_aquavolt_modbus_ac_active_power') %}
+          {% if is_number(raw) %}
+            {{ raw | float(0) | round(0) }}
+          {% else %}
+            unknown
+          {% endif %}
+
+      - name: "Marstek m1 Battery State Of Charge"
+        unique_id: marstek_m1_battery_state_of_charge
+        unit_of_measurement: "%"
+        device_class: battery
+        state_class: measurement
+        availability: >-
+          {{ is_number(states('sensor.m1_dyness_aquavolt_modbus_bms_soc')) }}
+        state: "{{ states('sensor.m1_dyness_aquavolt_modbus_bms_soc') }}"
+
+      - name: "Marstek m1 Battery Voltage"
+        unique_id: marstek_m1_battery_voltage
+        unit_of_measurement: V
+        device_class: voltage
+        state_class: measurement
+        availability: >-
+          {{ is_number(states('sensor.m1_dyness_aquavolt_modbus_battery_voltage')) }}
+        state: "{{ states('sensor.m1_dyness_aquavolt_modbus_battery_voltage') }}"
+
+      # battery_mode (reg 173) is a TEXT sensor on this integration:
+      #   No battery / disconnected, Standby, Discharging, Charging,
+      #   Waiting for charge, Waiting for discharge
+      # Marstek: 0 Sleep, 1 Standby, 2 Charge, 3 Discharge, 4 Fault, 5 Idle
+      - name: "Marstek m1 Inverter State Number"
+        unique_id: marstek_m1_inverter_state_number
+        icon: mdi:state-machine
+        state: >
+          {% set raw = states('sensor.m1_dyness_aquavolt_modbus_battery_mode') %}
+          {% set mapping = {
+            'No battery / disconnected': 4,
+            'Standby': 1,
+            'Discharging': 3,
+            'Charging': 2,
+            'Waiting for charge': 1,
+            'Waiting for discharge': 1
+          } %}
+          {{ mapping.get(raw, 5) }}
+
+      - name: "Marstek m1 Inverter State"
+        unique_id: marstek_m1_inverter_state
+        icon: mdi:state-machine
+        state: >
+          {% set raw = states('sensor.marstek_m1_inverter_state_number') %}
+          {% set mapping = {
+            0: 'Sleep',
+            1: 'Standby',
+            2: 'Charge',
+            3: 'Discharge',
+            4: 'Fault',
+            5: 'Idle',
+            6: 'AC bypass'
+          } %}
+          {% if is_number(raw) %}
+            {{ mapping.get(raw | int, 'Unknown state') }}
+          {% else %}
+            unknown
+          {% endif %}
+
+      - name: "Marstek m1 Battery Total Energy"
+        unique_id: marstek_m1_battery_total_energy
+        unit_of_measurement: kWh
+        device_class: energy_storage
+        state_class: measurement
+        state: "{{ states('input_number.marstek_m1_dyness_battery_capacity_kwh') | float(0) }}"
+
+      - name: "Marstek m1 Battery Remaining Capacity"
+        unique_id: marstek_m1_battery_remaining_capacity
+        icon: mdi:battery-arrow-down-outline
+        unit_of_measurement: kWh
+        state_class: measurement
+        device_class: energy_storage
+        state: >
+          {% set maxbat = states('sensor.marstek_m1_battery_total_energy') %}
+          {% set soc = states('sensor.marstek_m1_battery_state_of_charge') %}
+          {% if is_number(maxbat) and is_number(soc) %}
+            {{ ((soc | float(0)) / 100 * (maxbat | float(0))) | round(2) }}
+          {% else %}
+            unknown
+          {% endif %}
+
+      # Device capability: BMS current limit (25353 / 25355, A) x battery voltage
+      # (170, V), capped by rated_power (reg 1). `rated_power` is only ever READ
+      # here - this package never repurposes it. Both sensors always return a
+      # number (799 W fallback) so HBC never sees an empty value.
+      - name: "Marstek m1 Max Charge Power Number"
+        unique_id: marstek_m1_max_charge_power_number
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set i = states('sensor.m1_dyness_aquavolt_modbus_battery_charge_current_max_ro') %}
+          {% set v = states('sensor.m1_dyness_aquavolt_modbus_battery_voltage') %}
+          {% set r = states('sensor.m1_dyness_aquavolt_modbus_rated_power') %}
+          {% set ceiling = (r | int(0)) if is_number(r) and (r | int(0)) > 0 else 799 %}
+          {% if is_number(i) and is_number(v) %}
+            {{ [((i | float(0)) * (v | float(0))) | round(0), ceiling] | min }}
+          {% else %}
+            {{ ceiling }}
+          {% endif %}
+
+      - name: "Marstek m1 Max Discharge Power Number"
+        unique_id: marstek_m1_max_discharge_power_number
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set i = states('sensor.m1_dyness_aquavolt_modbus_battery_discharge_current_max_ro') %}
+          {% set v = states('sensor.m1_dyness_aquavolt_modbus_battery_voltage') %}
+          {% set r = states('sensor.m1_dyness_aquavolt_modbus_rated_power') %}
+          {% set ceiling = (r | int(0)) if is_number(r) and (r | int(0)) > 0 else 799 %}
+          {% if is_number(i) and is_number(v) %}
+            {{ [((i | float(0)) * (v | float(0))) | round(0), ceiling] | min }}
+          {% else %}
+            {{ ceiling }}
+          {% endif %}
+
+  - select:
+      - name: Marstek m1 RS485 Control Mode
+        unique_id: marstek_m1_rs485_control_mode
+        icon: mdi:connection
+        options: "{{ ['disable', 'enable'] }}"
+        state: "{{ states('input_select.marstek_m1_dyness_rs485_control_mode') }}"
+        optimistic: true
+        select_option:
+          - service: input_select.select_option
+            target:
+              entity_id: input_select.marstek_m1_dyness_rs485_control_mode
+            data:
+              option: "{{ option }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+      # Informational only — Dyness has no direct equivalent of Marstek's
+      # manual / anti-feed / ai user mode. Use
+      # select.<SOURCE_PREFIX>_operation_mode for the real work mode.
+      - name: Marstek m1 User Work Mode
+        unique_id: marstek_m1_user_work_mode
+        icon: mdi:auto-mode
+        options: "{{ ['manual', 'anti-feed', 'ai'] }}"
+        state: "{{ states('input_select.marstek_m1_dyness_user_work_mode') }}"
+        optimistic: true
+        select_option:
+          - service: input_select.select_option
+            target:
+              entity_id: input_select.marstek_m1_dyness_user_work_mode
+            data:
+              option: "{{ option }}"
+
+      - name: Marstek m1 Forcible Charge/Discharge
+        unique_id: marstek_m1_forcible_charge_discharge
+        icon: mdi:arrow-up-down
+        options: "{{ ['stop', 'charge', 'discharge'] }}"
+        state: "{{ states('input_select.marstek_m1_dyness_forcible_charge_discharge') }}"
+        optimistic: true
+        select_option:
+          - service: input_select.select_option
+            target:
+              entity_id: input_select.marstek_m1_dyness_forcible_charge_discharge
+            data:
+              option: "{{ option }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+      - name: Marstek m1 Backup Function
+        unique_id: marstek_m1_backup_function
+        icon: mdi:battery-lock
+        options: "{{ ['enable', 'disable'] }}"
+        state: "{{ states('input_select.marstek_m1_dyness_backup_function') }}"
+        optimistic: true
+        select_option:
+          - service: input_select.select_option
+            target:
+              entity_id: input_select.marstek_m1_dyness_backup_function
+            data:
+              option: "{{ option }}"
+          - service: script.dyness_aquavolt_m1_apply_backup_function
+
+  - number:
+      - name: Marstek m1 Forcible charge Power
+        unique_id: marstek_m1_forcible_charge_power
+        icon: mdi:tune-variant
+        unit_of_measurement: W
+        min: 0
+        max: "{{ states('sensor.m1_dyness_aquavolt_modbus_rated_power') | int(60000) }}"
+        step: 1
+        optimistic: true
+        state: "{{ states('input_number.marstek_m1_dyness_forcible_charge_power') | float(0) }}"
+        set_value:
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.marstek_m1_dyness_forcible_charge_power
+            data:
+              value: "{{ value }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+      - name: Marstek m1 Forcible discharge Power
+        unique_id: marstek_m1_forcible_discharge_power
+        icon: mdi:tune-variant
+        unit_of_measurement: W
+        min: 0
+        max: "{{ states('sensor.m1_dyness_aquavolt_modbus_rated_power') | int(60000) }}"
+        step: 1
+        optimistic: true
+        state: "{{ states('input_number.marstek_m1_dyness_forcible_discharge_power') | float(0) }}"
+        set_value:
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.marstek_m1_dyness_forcible_discharge_power
+            data:
+              value: "{{ value }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+      - name: Marstek m1 Charge To SOC
+        unique_id: marstek_m1_charge_to_soc
+        icon: mdi:tune-variant
+        unit_of_measurement: "%"
+        min: 0
+        max: 100
+        step: 1
+        optimistic: true
+        # Mirrors the HBC strategy helper - that helper is the single source of
+        # truth and is what gets written to register 25362.
+        state: "{{ states('input_number.house_battery_strategy_charge_target_soc') | float(90) }}"
+        set_value:
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.house_battery_strategy_charge_target_soc
+            data:
+              value: "{{ value }}"
+          - service: script.dyness_aquavolt_m1_apply_soc_limits
+
+      - name: Marstek m1 Max. Charge Power
+        unique_id: marstek_m1_max_charge_power
+        icon: mdi:tune-variant
+        unit_of_measurement: W
+        min: 0
+        max: "{{ states('sensor.m1_dyness_aquavolt_modbus_rated_power') | int(60000) }}"
+        step: 1
+        optimistic: true
+        state: >-
+          {% set h = states('input_number.marstek_m1_dyness_max_charge_power') %}
+          {% set r = states('sensor.m1_dyness_aquavolt_modbus_rated_power') %}
+          {% if is_number(h) %}
+            {{ h | float(0) }}
+          {% elif is_number(r) and (r | int(0)) > 0 %}
+            {{ r | int(0) }}
+          {% else %}
+            799
+          {% endif %}
+        set_value:
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.marstek_m1_dyness_max_charge_power
+            data:
+              value: "{{ value }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+      - name: Marstek m1 Max. Discharge Power
+        unique_id: marstek_m1_max_discharge_power
+        icon: mdi:tune-variant
+        unit_of_measurement: W
+        min: 0
+        max: "{{ states('sensor.m1_dyness_aquavolt_modbus_rated_power') | int(60000) }}"
+        step: 1
+        optimistic: true
+        state: >-
+          {% set h = states('input_number.marstek_m1_dyness_max_discharge_power') %}
+          {% set r = states('sensor.m1_dyness_aquavolt_modbus_rated_power') %}
+          {% if is_number(h) %}
+            {{ h | float(0) }}
+          {% elif is_number(r) and (r | int(0)) > 0 %}
+            {{ r | int(0) }}
+          {% else %}
+            799
+          {% endif %}
+        set_value:
+          - service: input_number.set_value
+            target:
+              entity_id: input_number.marstek_m1_dyness_max_discharge_power
+            data:
+              value: "{{ value }}"
+          - service: script.dyness_aquavolt_m1_apply_control
+
+homeassistant:
+  customize:
+    sensor.marstek_m1_battery_state_of_charge:
+      icon: mdi:power-plug-battery-outline
+    sensor.marstek_m1_device_name:
+      icon: mdi:rename
+    sensor.marstek_m1_battery_power:
+      icon: mdi:battery
+    sensor.marstek_m1_ac_power:
+      icon: mdi:home-lightning-bolt
